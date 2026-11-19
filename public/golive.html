@@ -692,6 +692,9 @@ async function preflight(){
   const out=[];
   if(d.obs) out.push('OBS: '+(d.obs.connected?'connected':'NOT CONNECTED')+(d.obs.streaming?' · already streaming':'')+
                      (d.obs.engine?(d.obs.engine==='ok'?' · outputs ok':' · OUTPUTS '+d.obs.engine):''));
+  if(d.obsEdit) out.push('EDIT PC OBS ('+(d.obsEdit.brands||[]).join(', ')+'): '+
+                         (d.obsEdit.connected?'connected':'NOT CONNECTED')+
+                         (d.obsEdit.connected?(d.obsEdit.engine==='ok'?' · outputs ok':' · OUTPUTS '+d.obsEdit.engine):''));
   for(const [k,p] of Object.entries(d.pages||{})){
     if(p.skipped){ out.push(k.toUpperCase()+': not configured (stays manual)'); continue; }
     out.push(k.toUpperCase()+': '+(p.ok?'ok':'FAIL '+(p.error||''))+

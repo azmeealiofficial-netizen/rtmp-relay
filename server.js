@@ -202,15 +202,35 @@ const OBS_SCENE_NEWSCAST = process.env.OBS_SCENE_NEWSCAST || 'NEWSCAST';
 const OBS_NC_FILTER      = process.env.OBS_NC_FILTER      || 'NewsCast';
 const OBS_FTB_NEWSCAST   = process.env.OBS_FTB_NEWSCAST   || 'FTB — Black (NEWSCAST)';
 
+// ---- Second OBS: the editing PC (19 Nov 2026) -----------------------
+// DHUVAS and NewsCast moved off the production PC onto an editing PC with an
+// NVIDIA card (NVENC) that uploads over the Ooredoo line. It runs its own
+// OBS ("VxD Edit Output" collection) with the DHUVAS and NEWSCAST scenes fed
+// by NDI from production. The relay holds a SECOND websocket to it, on the
+// office LAN (the relay VM and the editing PC sit on the same 192.168.18.x
+// network, so no tunnel is involved).
+//   OBS_EDIT_WS_URL       e.g. ws://192.168.18.60:4455   (unset = old behaviour,
+//                         every branch on the production OBS)
+//   OBS_EDIT_WS_PASSWORD  obs-websocket password on the editing PC
+//   OBS_EDIT_BRANDS       which branches live there, default "dhuvas,newscast"
+const OBS_EDIT_URL      = process.env.OBS_EDIT_WS_URL      || '';
+const OBS_EDIT_PASSWORD = process.env.OBS_EDIT_WS_PASSWORD || '';
+const OBS_EDIT_BRANDS   = new Set((process.env.OBS_EDIT_BRANDS || 'dhuvas,newscast')
+  .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+// YouTube is pinned to production: it rides the VOICE scene, and the YouTube
+// key checks (ytObsFilterKey) only ever talk to the production OBS.
+const hostFor = (brand) => (OBS_EDIT_URL && brand !== 'youtube' && OBS_EDIT_BRANDS.has(brand)) ? 'edit' : 'main';
+
 // Every broadcast Branch Output filter, by destination. `flag` is the
 // obsState field the panels already read (branchLive / ytLive are kept
 // under their old names so live.html and index.html keep working).
+// `host` says which OBS holds it: 'main' = production PC, 'edit' = editing PC.
 // Monitor and Record are deliberately NOT here — they are never disarmed
 // at END LIVE.
 const BRANCHES = {
-  dhuvas:   { scene: OBS_SCENE_DHUVAS,   filter: OBS_BRANCH_FILTER, flag: 'branchLive', label: 'Dhuvas' },
-  youtube:  { scene: OBS_SCENE_VOICE,    filter: OBS_YT_FILTER,     flag: 'ytLive',     label: 'YouTube' },
-  newscast: { scene: OBS_SCENE_NEWSCAST, filter: OBS_NC_FILTER,     flag: 'ncLive',     label: 'NewsCast' },
+  dhuvas:   { scene: OBS_SCENE_DHUVAS,   filter: OBS_BRANCH_FILTER, flag: 'branchLive', label: 'Dhuvas',   host: hostFor('dhuvas') },
+  youtube:  { scene: OBS_SCENE_VOICE,    filter: OBS_YT_FILTER,     flag: 'ytLive',     label: 'YouTube',  host: hostFor('youtube') },
+  newscast: { scene: OBS_SCENE_NEWSCAST, filter: OBS_NC_FILTER,     flag: 'ncLive',     label: 'NewsCast', host: hostFor('newscast') },
 };
 const BRANCH_IDS = Object.keys(BRANCHES);
 // obs-websocket's wording when a scene or filter does not exist. NewsCast
@@ -223,6 +243,32 @@ const obsMissing = (e) => /No (source|filter) was found|not found/i.test((e && e
 const OBS_CAM_PREFIX = process.env.OBS_CAM_PREFIX || 'CAM';
 
 const obs = OBSWebSocket ? new OBSWebSocket() : null;
+const obsEdit = (OBSWebSocket && OBS_EDIT_URL) ? new OBSWebSocket() : null;
+
+// Connection state of the editing PC's OBS. Exposed as obsState.edit so
+// /api/obs and the preflight show it next to the production one.
+const obsEditState = {
+  enabled: !!OBS_EDIT_URL,
+  url: OBS_EDIT_URL,
+  brands: BRANCH_IDS.filter((t) => BRANCHES[t].host === 'edit'),
+  connected: false,
+  obsVersion: '',
+  lastError: '',
+  lastUpdate: 0,
+};
+
+const obsClient = (host) => (host === 'edit' ? obsEdit : obs);
+const hostLabel = (host) => (host === 'edit' ? 'editing PC OBS' : 'OBS');
+function hostConnected(host) {
+  return host === 'edit' ? !!(obsEdit && obsEditState.connected) : !!(obs && obsState.connected);
+}
+function requireHost(host, what) {
+  if (hostConnected(host)) return obsClient(host);
+  const why = host === 'edit'
+    ? (obsEditState.enabled ? (obsEditState.lastError || 'not connected') : 'OBS_EDIT_WS_URL not set')
+    : (obsState.lastError || 'not connected');
+  throw new Error((what ? what + ': ' : '') + hostLabel(host) + ' not connected (' + why + ')');
+}
 
 const obsState = {
   connected: false,
@@ -248,6 +294,7 @@ const obsState = {
   },
   lastError: '',
   lastUpdate: 0,
+  edit: obsEditState,      // the editing PC's OBS (DHUVAS / NewsCast), see OBS_EDIT_WS_URL
 };
 
 // vMix used amplitude = (v/100)^4. OBS's own fader is cubic, so the cube
@@ -259,6 +306,39 @@ let obsReconnectTimer = null;
 let obsBackoff = 2000;
 let lastBytes = 0, lastBytesAt = 0;
 
+// Reads the enabled state of every broadcast branch held by `host`.
+// Same rules as before the split: a missing Dhuvas filter is not fatal (the
+// lamp keeps its last value), a missing YouTube/NewsCast filter reads as off,
+// and NewsCast's presence is what ncReady reports.
+async function refreshBranchFlags(host) {
+  const c = obsClient(host);
+  if (!c || !hostConnected(host)) return;
+  for (const t of BRANCH_IDS) {
+    const b = BRANCHES[t];
+    if (b.host !== host) continue;
+    try {
+      const f = await c.call('GetSourceFilter', { sourceName: b.scene, filterName: b.filter });
+      obsState[b.flag] = !!f.filterEnabled;
+      if (t === 'newscast') obsState.ncReady = true;
+    } catch (e) {
+      if (t === 'dhuvas') continue;              // not set up yet — not fatal
+      obsState[b.flag] = false;
+      if (t === 'newscast') obsState.ncReady = false;
+    }
+  }
+  if (host === 'edit') obsEditState.lastUpdate = Date.now();
+}
+
+// A branch filter was switched on or off in an OBS (by us or by hand).
+function onBranchFilterEvent(host, e) {
+  for (const t of BRANCH_IDS) {
+    const b = BRANCHES[t];
+    if (b.host === host && e.sourceName === b.scene && e.filterName === b.filter) {
+      obsState[b.flag] = !!e.filterEnabled;
+    }
+  }
+}
+
 async function obsRefreshScene() {
   if (!obs || !obsState.connected) return;
   try {
@@ -269,27 +349,7 @@ async function obsRefreshScene() {
       .reverse(); // top of the OBS list first — matches what the operator sees
   } catch (e) { obsState.lastError = 'scene: ' + e.message; }
 
-  try {
-    const f = await obs.call('GetSourceFilter', {
-      sourceName: OBS_SCENE_DHUVAS, filterName: OBS_BRANCH_FILTER,
-    });
-    obsState.branchLive = !!f.filterEnabled;
-  } catch (e) { /* filter may not exist yet — not fatal */ }
-
-  try {
-    const y = await obs.call('GetSourceFilter', {
-      sourceName: OBS_SCENE_VOICE, filterName: OBS_YT_FILTER,
-    });
-    obsState.ytLive = !!y.filterEnabled;
-  } catch (e) { obsState.ytLive = false; /* no YouTube filter — not fatal */ }
-
-  try {
-    const n = await obs.call('GetSourceFilter', {
-      sourceName: OBS_SCENE_NEWSCAST, filterName: OBS_NC_FILTER,
-    });
-    obsState.ncLive = !!n.filterEnabled;
-    obsState.ncReady = true;
-  } catch (e) { obsState.ncLive = false; obsState.ncReady = false; /* not set up yet */ }
+  await refreshBranchFlags('main');
 
   // Which recorder are we actually driving? The Branch Output filter on
   // Program is preferred because it is the only one that produces the clean
@@ -447,15 +507,7 @@ if (obs) {
     if (e.sceneName === OBS_SCENE_VOICE) obsRefreshScene();
   });
   obs.on('SourceFilterEnableStateChanged', (e) => {
-    if (e.sourceName === OBS_SCENE_DHUVAS && e.filterName === OBS_BRANCH_FILTER) {
-      obsState.branchLive = !!e.filterEnabled;
-    }
-    if (e.sourceName === OBS_SCENE_VOICE && e.filterName === OBS_YT_FILTER) {
-      obsState.ytLive = !!e.filterEnabled;
-    }
-    if (e.sourceName === OBS_SCENE_NEWSCAST && e.filterName === OBS_NC_FILTER) {
-      obsState.ncLive = !!e.filterEnabled;
-    }
+    onBranchFilterEvent('main', e);
     if (e.sourceName === OBS_SCENE_PROGRAM && e.filterName === OBS_REC_FILTER) {
       obsState.recording = !!e.filterEnabled;
     }
@@ -473,6 +525,58 @@ if (obs) {
   obsConnect();
   setInterval(obsPollStats, 2000);
   setInterval(() => { if (obsState.connected) obsRefreshScene(); }, 15000);
+}
+
+// ---- the editing PC's OBS -------------------------------------
+// Only branch filters (and the FTB layers of its scenes) are driven here.
+// Everything else — TAKE, VOICE, Monitor, Record, audio — stays on the
+// production OBS. If this connection is down, VOICE is unaffected; DHUVAS /
+// NewsCast cannot be armed and the preflight says so.
+let obsEditReconnectTimer = null;
+let obsEditBackoff = 2000;
+
+function obsEditScheduleReconnect() {
+  if (obsEditReconnectTimer) return;
+  obsEditReconnectTimer = setTimeout(() => {
+    obsEditReconnectTimer = null;
+    obsEditConnect();
+  }, obsEditBackoff);
+  obsEditBackoff = Math.min(obsEditBackoff * 2, 30000);
+}
+
+async function obsEditConnect() {
+  if (!obsEdit) return;
+  try {
+    const info = await obsEdit.connect(OBS_EDIT_URL, OBS_EDIT_PASSWORD || undefined, { rpcVersion: 1 });
+    obsEditState.connected = true;
+    obsEditState.obsVersion = (info && info.obsWebSocketVersion) || '';
+    obsEditState.lastError = '';
+    obsEditBackoff = 2000;
+    console.log('Editing PC OBS connected:', OBS_EDIT_URL, 'ws v' + obsEditState.obsVersion);
+    await refreshBranchFlags('edit');
+  } catch (e) {
+    obsEditState.connected = false;
+    obsEditState.lastError = e.message;
+    obsEditScheduleReconnect();
+  }
+}
+
+if (obsEdit) {
+  obsEdit.on('ConnectionClosed', () => {
+    if (obsEditState.connected) mlog('editing PC OBS connection closed');
+    obsEditState.connected = false;
+    obsEditScheduleReconnect();
+  });
+  obsEdit.on('ConnectionError', (e) => {
+    obsEditState.connected = false;
+    obsEditState.lastError = (e && e.message) ? e.message : 'connection error';
+  });
+  obsEdit.on('SourceFilterEnableStateChanged', (e) => onBranchFilterEvent('edit', e));
+
+  obsEditConnect();
+  setInterval(() => { if (obsEditState.connected) refreshBranchFlags('edit'); }, 15000);
+} else if (OBS_EDIT_URL) {
+  console.error('OBS_EDIT_WS_URL is set but obs-websocket-js is unavailable — editing PC control disabled');
 }
 
 function obsGuard(res) {
@@ -527,11 +631,15 @@ app.post('/api/obs/ftb', async (req, res) => {
   if (!obsGuard(res)) return;
   try {
     const on = (req.body && typeof req.body.on === 'boolean') ? req.body.on : !obsState.ftb;
-    for (const [scene, src] of [[OBS_SCENE_VOICE, OBS_FTB_VOICE], [OBS_SCENE_DHUVAS, OBS_FTB_DHUVAS],
-                                [OBS_SCENE_NEWSCAST, OBS_FTB_NEWSCAST]]) {
+    // Each brand's FTB layer lives in whichever OBS holds that brand's scene.
+    for (const [scene, src, host] of [[OBS_SCENE_VOICE, OBS_FTB_VOICE, 'main'],
+                                      [OBS_SCENE_DHUVAS, OBS_FTB_DHUVAS, BRANCHES.dhuvas.host],
+                                      [OBS_SCENE_NEWSCAST, OBS_FTB_NEWSCAST, BRANCHES.newscast.host]]) {
+      if (!hostConnected(host)) continue;
+      const c = obsClient(host);
       try {
-        const { sceneItemId } = await obs.call('GetSceneItemId', { sceneName: scene, sourceName: src });
-        await obs.call('SetSceneItemEnabled', { sceneName: scene, sceneItemId, sceneItemEnabled: on });
+        const { sceneItemId } = await c.call('GetSceneItemId', { sceneName: scene, sourceName: src });
+        await c.call('SetSceneItemEnabled', { sceneName: scene, sceneItemId, sceneItemEnabled: on });
       } catch (e) { /* one scene missing its FTB source shouldn't kill the other */ }
     }
     obsState.ftb = on;
@@ -567,11 +675,15 @@ app.post('/api/obs/mute', async (req, res) => {
 // Normally follows the main stream via interlock; this is the manual
 // override for running one brand without the other.
 app.post('/api/obs/branch', async (req, res) => {
-  if (!obsGuard(res)) return;
   try {
     const target = (req.body && req.body.target) || 'dhuvas';
     const b = BRANCHES[target];
     if (!b) return res.status(400).json({ error: 'target must be one of ' + BRANCH_IDS.join(', ') });
+    // Guard the OBS that actually holds this branch, not always production.
+    if (b.host === 'main') { if (!obsGuard(res)) return; }
+    else if (!hostConnected('edit')) {
+      return res.status(502).json({ error: b.label + ': editing PC OBS not connected: ' + (obsEditState.lastError || '') });
+    }
     const currently = obsState[b.flag];
     const enabled = (req.body && typeof req.body.enabled === 'boolean') ? req.body.enabled : !currently;
 
@@ -608,18 +720,9 @@ app.post('/api/obs/destination', async (req, res) => {
         streamServiceType: 'rtmp_custom',
         streamServiceSettings: { server, key, use_auth: false },
       });
-    } else if (target === 'dhuvas') {
-      // Read first, patch, write back — the plugin stores far more than
-      // these two fields and a bare set would wipe the rest.
-      const cur = await obs.call('GetSourceFilter', {
-        sourceName: OBS_SCENE_DHUVAS, filterName: OBS_BRANCH_FILTER,
-      });
-      const settings = Object.assign({}, cur.filterSettings, { server, key });
-      await obs.call('SetSourceFilterSettings', {
-        sourceName: OBS_SCENE_DHUVAS, filterName: OBS_BRANCH_FILTER,
-        filterSettings: settings, overlay: true,
-      });
-    } else if (target === 'youtube' || target === 'newscast') {
+    } else if (target === 'dhuvas' || target === 'youtube' || target === 'newscast') {
+      // setDestination reads, patches and writes back on whichever OBS holds
+      // the branch (the plugin stores far more than these two fields).
       await setDestination(target, server, key);
     } else {
       return res.status(400).json({ error: "target must be 'voice', 'dhuvas', 'youtube' or 'newscast'" });
@@ -629,12 +732,17 @@ app.post('/api/obs/destination', async (req, res) => {
 });
 
 // ---- raw passthrough, for anything not wrapped above ---------
+// {"host": "edit"} sends it to the editing PC's OBS instead of production.
 app.post('/api/obs/call', async (req, res) => {
-  if (!obsGuard(res)) return;
+  const host = (req.body && req.body.host === 'edit') ? 'edit' : 'main';
+  if (host === 'main') { if (!obsGuard(res)) return; }
+  else if (!hostConnected('edit')) {
+    return res.status(502).json({ error: 'editing PC OBS not connected: ' + (obsEditState.lastError || '') });
+  }
   try {
     const { request, data } = req.body || {};
     if (!request) return res.status(400).json({ error: 'request required' });
-    const out = await obs.call(request, data || {});
+    const out = await obsClient(host).call(request, data || {});
     res.json({ ok: true, data: out });
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
@@ -766,7 +874,7 @@ async function ingestProven(dests) {
   }
   for (const t of ['dhuvas', 'newscast']) {
     if (!dests[t]) continue;
-    const f = await obs.call('GetSourceFilter', {
+    const f = await obsCallOn(BRANCHES[t].host, 'GetSourceFilter', {
       sourceName: BRANCHES[t].scene, filterName: BRANCHES[t].filter,
     });
     return !!f.filterEnabled;
@@ -787,11 +895,21 @@ async function ingestProven(dests) {
 // check below asks whether an output is actually RUNNING, with a timeout,
 // instead of trusting that a command did not throw.
 function obsCallT(requestType, data, ms) {
+  return obsCallOn('main', requestType, data, ms);
+}
+
+// Same, on a chosen OBS. The editing PC's errors say "editing PC" so the
+// phone tells the operator WHICH machine to go and look at.
+function obsCallOn(host, requestType, data, ms) {
   ms = ms || 5000;
+  let c;
+  try { c = host === 'main' ? obs : requireHost(host); }
+  catch (e) { return Promise.reject(e); }
+  const who = host === 'edit' ? 'Editing PC OBS' : 'OBS';
   return Promise.race([
-    obs.call(requestType, data),
+    c.call(requestType, data),
     new Promise((_, rej) => setTimeout(() => rej(new Error(
-      'OBS did not answer ' + requestType + ' within ' + (ms / 1000) + 's - OBS may be frozen')), ms)),
+      who + ' did not answer ' + requestType + ' within ' + (ms / 1000) + 's - ' + who + ' may be frozen')), ms)),
   ]);
 }
 
@@ -812,9 +930,10 @@ async function waitFor(fn, timeoutMs, everyMs) {
 // creates a real OBS output named "<filter name> (<n>)", which
 // GetOutputList / GetOutputStatus do report. { supported:false } means this
 // obs-websocket cannot tell us, and callers fall back to filter-enabled.
-async function branchOutputStatus(filterName) {
+async function branchOutputStatus(filterName, host) {
+  host = host || 'main';
   let list;
-  try { list = await obsCallT('GetOutputList'); }
+  try { list = await obsCallOn(host, 'GetOutputList'); }
   catch (e) {
     if (/frozen/.test(e.message)) throw e;
     return { supported: false };
@@ -823,7 +942,7 @@ async function branchOutputStatus(filterName) {
   const res = { supported: true, found: outs.length > 0, active: false, reconnecting: false, bytes: 0 };
   for (const o of outs) {
     try {
-      const s = await obsCallT('GetOutputStatus', { outputName: o.outputName });
+      const s = await obsCallOn(host, 'GetOutputStatus', { outputName: o.outputName });
       if (s.outputActive) res.active = true;
       if (s.outputReconnecting) res.reconnecting = true;
       res.bytes += s.outputBytes || 0;
@@ -844,11 +963,11 @@ async function pageIngestUp(brand) {
     return !!st.outputActive && (st.outputBytes || 0) > 0;
   }
   const br = BRANCHES[brand];
-  const f = await obsCallT('GetSourceFilter', {
+  const f = await obsCallOn(br.host, 'GetSourceFilter', {
     sourceName: br.scene, filterName: br.filter,
   });
   if (!f.filterEnabled) return false;
-  const b = await branchOutputStatus(br.filter);
+  const b = await branchOutputStatus(br.filter, br.host);
   // Old obs-websocket without GetOutputList -> filter state is all we have.
   if (!b.supported) return true;
   // Confirmed on the production OBS (30 Oct): a running Branch Output filter
@@ -906,8 +1025,12 @@ function splitStreamUrl(u) {
 async function setBranchEnabled(target, enabled) {
   const b = BRANCHES[target];
   if (!b) throw new Error('unknown branch ' + target);
+  // The editing PC being unreachable is NOT "the filter is missing": it may
+  // well be broadcasting, so a disarm must not quietly report success.
+  const c = b.host === 'main' ? obs : requireHost(b.host, b.label +
+    (enabled ? '' : ' - could not switch it OFF, do it by hand on the editing PC'));
   try {
-    await obs.call('SetSourceFilterEnabled', {
+    await c.call('SetSourceFilterEnabled', {
       sourceName: b.scene, filterName: b.filter, filterEnabled: enabled,
     });
   } catch (e) {
@@ -916,7 +1039,7 @@ async function setBranchEnabled(target, enabled) {
     // the NEWSCAST scene has been built in OBS, without reporting a problem.
     if (!enabled && obsMissing(e)) { obsState[b.flag] = false; return; }
     if (enabled && obsMissing(e)) {
-      throw new Error(b.label + ': no "' + b.filter + '" Branch Output filter on the ' + b.scene + ' scene in OBS');
+      throw new Error(b.label + ': no "' + b.filter + '" Branch Output filter on the ' + b.scene + ' scene in ' + hostLabel(b.host));
     }
     throw e;
   }
@@ -955,15 +1078,16 @@ async function setDestination(brand, server, key) {
   }
   const br = BRANCHES[brand];
   if (!br) throw new Error('unknown destination ' + brand);
+  const c = br.host === 'main' ? obs : requireHost(br.host, br.label);
   const sourceName = br.scene;
   const filterName = br.filter;
-  const cur = await obs.call('GetSourceFilter', { sourceName, filterName });
+  const cur = await c.call('GetSourceFilter', { sourceName, filterName });
   // Writing identical settings still makes the plugin log "Settings change
   // detected, Attempting restart" — harmless while disarmed, fatal while
   // live. Skip the write when nothing changes.
   const s = cur.filterSettings || {};
   if (s.server === server && s.key === key) return;
-  await obs.call('SetSourceFilterSettings', {
+  await c.call('SetSourceFilterSettings', {
     sourceName, filterName,
     filterSettings: Object.assign({}, s, { server, key }),
     overlay: true,
@@ -1322,14 +1446,19 @@ async function matchStartInner(req, res, { title, description, autoPublish, want
     if (!(p.id && p.token)) {
       ncError = 'no page token on the server (set FB_NEWSCAST_PAGE_ID and FB_NEWSCAST_TOKEN)';
     } else {
+      const ncHost = BRANCHES.newscast.host;
       try {
-        await obsCallT('GetSourceFilter', { sourceName: OBS_SCENE_NEWSCAST, filterName: OBS_NC_FILTER });
+        await obsCallOn(ncHost, 'GetSourceFilter', { sourceName: OBS_SCENE_NEWSCAST, filterName: OBS_NC_FILTER });
         obsState.ncReady = true;
       } catch (e) {
-        if (/frozen/.test(e.message)) throw e;
+        // A frozen PRODUCTION OBS stops everything. A frozen or unreachable
+        // editing PC only costs NewsCast, which is optional by design.
+        if (ncHost === 'main' && /frozen/.test(e.message)) throw e;
         obsState.ncReady = false;
-        ncError = 'not set up in OBS — needs a "' + OBS_NC_FILTER + '" Branch Output filter on a ' +
-          OBS_SCENE_NEWSCAST + ' scene';
+        ncError = (ncHost === 'edit' && (/not connected|frozen/.test(e.message)))
+          ? e.message
+          : 'not set up in ' + hostLabel(ncHost) + ' — needs a "' + OBS_NC_FILTER +
+            '" Branch Output filter on a ' + OBS_SCENE_NEWSCAST + ' scene';
       }
     }
     if (ncError) {
@@ -1367,6 +1496,21 @@ async function matchStartInner(req, res, { title, description, autoPublish, want
   }
   if (obsState.streaming) {
     return res.status(409).json({ error: 'OBS is already streaming — stop it before starting a match' });
+  }
+
+  // DHUVAS on the editing PC: prove that OBS is there and has the filter
+  // BEFORE any broadcast exists, so a missing PC is a clear refusal on the
+  // phone instead of a rolled-back go-live with a half-made broadcast.
+  if (dests.dhuvas && BRANCHES.dhuvas.host === 'edit' && FB_PAGES.dhuvas.id && FB_PAGES.dhuvas.token) {
+    try {
+      await obsCallOn('edit', 'GetSourceFilter', { sourceName: OBS_SCENE_DHUVAS, filterName: OBS_BRANCH_FILTER });
+    } catch (e) {
+      const why = obsMissing(e)
+        ? 'no "' + OBS_BRANCH_FILTER + '" Branch Output filter on the ' + OBS_SCENE_DHUVAS + ' scene in the editing PC OBS'
+        : e.message;
+      mlog('start REFUSED: DHUVAS', why);
+      return res.status(409).json({ error: 'DHUVAS: ' + why + ' — fix it, or untick DHUVAS and go live without it' });
+    }
   }
 
   const created = {};
@@ -1505,7 +1649,7 @@ async function matchStartInner(req, res, { title, description, autoPublish, want
     if (ytArmed) {
       // YouTube failing must not take the Facebook event down with it.
       const ok = await waitFor(async () => {
-        const b = await branchOutputStatus(OBS_YT_FILTER);
+        const b = await branchOutputStatus(OBS_YT_FILTER, BRANCHES.youtube.host);
         return !b.supported || (b.found && b.active && b.bytes > 0);
       }, startMs, 1000);
       if (!ok) {
@@ -1650,33 +1794,48 @@ app.post('/api/match/publish', async (req, res) => {
 app.post('/api/match/end', async (req, res) => {
   const errors = [];
 
-  // Stop the encoder first — ending the broadcasts while OBS is still
-  // pushing leaves Facebook trying to ingest a stream nobody is watching.
-  if (obs && obsState.connected) {
-    // Disarm the broadcast branches BEFORE StopStream. Under Always ON they
-    // do not stop with the main stream — leaving either enabled keeps it
-    // pushing after the event has "ended", which is the worst way to find
-    // out this setting changed. Monitor is deliberately left running.
-    for (const t of BRANCH_IDS) {
-      try { await setBranchEnabled(t, false); }
-      catch (e) { errors.push(`branch ${t}: ${e.message}`); }
-    }
-    // 29 Oct: Facebook's broadcasts were ended while the DHUVAS output was
-    // still connected. Facebook cut it off, Branch Output tried to reconnect
-    // to the dead key, and OBS froze for seven hours. So: wait until each
-    // branch output has really stopped (retrying the disarm once) BEFORE
-    // the broadcasts are ended below.
-    for (const t of BRANCH_IDS) {
-      const name = BRANCH_FILTER_NAME[t];
-      const stopped = () => branchOutputStatus(name).then((b) => !b.supported || !b.active);
-      let ok = await waitFor(stopped, 8000, 500);
-      if (!ok) {
-        mlog('branch', t, 'still running after disarm - retrying');
-        try { await setBranchEnabled(t, false); } catch (_) {}
-        ok = await waitFor(stopped, 8000, 500);
+  // Disarm the broadcast branches BEFORE StopStream. Under Always ON they
+  // do not stop with the main stream — leaving either enabled keeps it
+  // pushing after the event has "ended", which is the worst way to find
+  // out this setting changed. Monitor is deliberately left running.
+  // Each branch is disarmed on whichever OBS holds it, so DHUVAS/NewsCast
+  // on the editing PC are still switched off if production OBS is down.
+  const usedDests = matchState.dests || {};
+  const toCheck = [];
+  for (const t of BRANCH_IDS) {
+    const h = BRANCHES[t].host;
+    if (!hostConnected(h)) {
+      // Production down is reported once, below. An unreachable editing PC
+      // only matters if this event used that branch or it was last seen ON.
+      if (h === 'edit' && (usedDests[t] || obsState[BRANCHES[t].flag])) {
+        errors.push(`${BRANCHES[t].label}: editing PC OBS not connected - switch its Branch Output OFF by hand on the editing PC`);
       }
-      if (!ok) errors.push(`branch ${t}: output still running after disarm - check OBS, restart it before the next event`);
+      continue;
     }
+    try { await setBranchEnabled(t, false); toCheck.push(t); }
+    catch (e) { errors.push(`branch ${t}: ${e.message}`); toCheck.push(t); }
+  }
+  // 29 Oct: Facebook's broadcasts were ended while the DHUVAS output was
+  // still connected. Facebook cut it off, Branch Output tried to reconnect
+  // to the dead key, and OBS froze for seven hours. So: wait until each
+  // branch output has really stopped (retrying the disarm once) BEFORE
+  // the broadcasts are ended below.
+  for (const t of toCheck) {
+    const name = BRANCH_FILTER_NAME[t];
+    const h = BRANCHES[t].host;
+    const stopped = () => branchOutputStatus(name, h).then((b) => !b.supported || !b.active);
+    let ok = await waitFor(stopped, 8000, 500);
+    if (!ok) {
+      mlog('branch', t, 'still running after disarm - retrying');
+      try { await setBranchEnabled(t, false); } catch (_) {}
+      ok = await waitFor(stopped, 8000, 500);
+    }
+    if (!ok) errors.push(`branch ${t}: output still running after disarm - check ${hostLabel(h)}, restart it before the next event`);
+  }
+
+  // Stop the encoder — ending the broadcasts while OBS is still pushing
+  // leaves Facebook trying to ingest a stream nobody is watching.
+  if (obs && obsState.connected) {
     // Only stop the encoder if it is actually running. A DHUVAS-only or
     // YouTube-only event never started it, and StopStream on an idle OBS
     // throws - which would report a clean end as "ended with problems".
@@ -1875,15 +2034,17 @@ async function tokenHealth(token) {
 // Read-only: every output OBS knows about, and whether it is running. Used to
 // confirm Branch Output's naming ("Branch Output (0)", "YouTube (0)") so the
 // output-level checks above can be trusted. Names and flags only, no keys.
+// ?host=edit lists the editing PC's outputs instead.
 app.get('/api/obs/outputs', async (req, res) => {
-  if (!obs || !obsState.connected) return res.status(503).json({ error: 'OBS not connected' });
+  const host = req.query.host === 'edit' ? 'edit' : 'main';
+  if (!hostConnected(host)) return res.status(503).json({ error: hostLabel(host) + ' not connected' });
   try {
-    const list = await obsCallT('GetOutputList');
+    const list = await obsCallOn(host, 'GetOutputList');
     const outputs = [];
     for (const o of (list.outputs || [])) {
       const row = { name: o.outputName, kind: o.outputKind, active: !!o.outputActive };
       try {
-        const st = await obsCallT('GetOutputStatus', { outputName: o.outputName });
+        const st = await obsCallOn(host, 'GetOutputStatus', { outputName: o.outputName });
         row.active = !!st.outputActive; row.reconnecting = !!st.outputReconnecting; row.bytes = st.outputBytes || 0;
       } catch (_) { /* some outputs do not report status */ }
       outputs.push(row);
@@ -1955,9 +2116,9 @@ app.get('/api/match/check', async (req, res) => {
   // NewsCast configured on Facebook but not built in OBS: not a failure —
   // GO LIVE drops it — but worth knowing before you tick it.
   out.newscast = { obsReady: obsState.ncReady, scene: OBS_SCENE_NEWSCAST, filter: OBS_NC_FILTER };
-  if (FB_PAGES.newscast.id && FB_PAGES.newscast.token && obsState.connected && !obsState.ncReady) {
+  if (FB_PAGES.newscast.id && FB_PAGES.newscast.token && hostConnected(BRANCHES.newscast.host) && !obsState.ncReady) {
     out.warnings.push('NewsCast: no "' + OBS_NC_FILTER + '" Branch Output filter on a ' + OBS_SCENE_NEWSCAST +
-      ' scene in OBS — NewsCast will be DROPPED if you pick it.');
+      ' scene in ' + hostLabel(BRANCHES.newscast.host) + ' — NewsCast will be DROPPED if you pick it.');
   }
   // Say plainly which recorder is wired up. "Recording: on" means nothing if
   // the file turns out to be the branded output you cannot re-cut.
@@ -2068,6 +2229,7 @@ app.get('/api/match/check', async (req, res) => {
         await obsCallT('GetStreamStatus');
         if (!matchState.live) {
           for (const t of BRANCH_IDS) {
+            if (BRANCHES[t].host !== 'main') continue;   // editing PC is checked below
             const b = await branchOutputStatus(BRANCH_FILTER_NAME[t]);
             if (b.supported && (b.active || b.reconnecting)) {
               out.obs.engine = 'STUCK';
@@ -2082,6 +2244,48 @@ app.get('/api/match/check', async (req, res) => {
         out.obs.engine = 'NOT RESPONDING';
         out.warnings.push(e.message + '. End OBS in Task Manager and reopen it.');
         out.ok = false;
+      }
+    }
+  }
+  // The editing PC's OBS (DHUVAS / NewsCast since 19 Nov 2026). Down = those
+  // brands cannot go out, which is a failed preflight, not a footnote.
+  if (obsEditState.enabled) {
+    const eb = obsEditState.brands;
+    out.obsEdit = { url: OBS_EDIT_URL, connected: obsEditState.connected, brands: eb, engine: 'ok' };
+    if (!obsEditState.connected) {
+      out.obsEdit.engine = 'NOT CONNECTED';
+      out.warnings.push('Editing PC OBS is NOT CONNECTED (' + (obsEditState.lastError || 'no answer') + ') — ' +
+        eb.map((t) => BRANCHES[t].label).join(' and ') + ' cannot go live. Open OBS on the editing PC ' +
+        '(WebSocket server on), check its cable to the office network, then run this again.');
+      out.ok = false;
+    } else {
+      for (const t of eb) {
+        const br = BRANCHES[t];
+        try {
+          await obsCallOn('edit', 'GetSourceFilter', { sourceName: br.scene, filterName: br.filter });
+          if (!matchState.live) {
+            const b = await branchOutputStatus(br.filter, 'edit');
+            if (b.supported && (b.active || b.reconnecting)) {
+              out.obsEdit.engine = 'STUCK';
+              out.warnings.push(br.label + ' output on the editing PC is still ' +
+                (b.reconnecting ? 'RECONNECTING' : 'RUNNING') + ' with no event - restart OBS on the editing PC.');
+              out.ok = false;
+            }
+          }
+        } catch (e) {
+          if (obsMissing(e)) {
+            // A missing NewsCast is already reported by the NewsCast check above.
+            if (t !== 'newscast') {
+              out.warnings.push(br.label + ': no "' + br.filter + '" Branch Output filter on the ' + br.scene +
+                ' scene in the editing PC OBS.');
+              out.ok = false;
+            }
+          } else {
+            out.obsEdit.engine = 'NOT RESPONDING';
+            out.warnings.push(e.message + '. Restart OBS on the editing PC.');
+            out.ok = false;
+          }
+        }
       }
     }
   }
