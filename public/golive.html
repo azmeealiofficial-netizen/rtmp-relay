@@ -84,6 +84,9 @@ textarea::placeholder{color:var(--t3)}
 .d-name{font-size:14px;font-weight:700;letter-spacing:.2px}
 .d-note{font-size:11px;color:var(--t3);margin-top:2px}
 .d-note a{color:var(--t2);text-decoration:underline;text-underline-offset:2px}
+.d-rate{font-size:11px;font-weight:700;margin-top:3px;font-variant-numeric:tabular-nums;color:var(--grn)}
+.d-rate.warn{color:var(--amb)}.d-rate.err{color:var(--red)}
+.d-rate .h{color:var(--t3);font-weight:600}
 .pill{flex:none;font-size:10px;font-weight:800;letter-spacing:.6px;padding:7px 12px;border-radius:999px;
   background:var(--card2);color:var(--t3);border:1px solid transparent;white-space:nowrap}
 .pill.on{background:#22c55e12;border-color:#22c55e30;color:var(--grn)}
@@ -214,6 +217,37 @@ let connected=false, streaming=false, ytLive=false, dhLive=false, ncLive=false, 
 // mistake here is the silent one — finding out afterwards that the match you
 // wanted to cut highlights from was never written to disk.
 let recording=false, recMode='none', recWanted=true;
+// Live upload readout per destination (relay's obsState.rates). RP keeps,
+// per output, the best speed seen while it has been running and the last
+// dropped/total counters, so the colour reflects what is happening NOW
+// rather than a blip twenty minutes ago.
+let R={}, RP={};
+function rateTrack(next){
+  for(const k of ['voice','dhuvas','youtube','newscast']){
+    const r=next&&next[k];
+    if(!r||!r.active){ delete RP[k]; continue; }
+    const p=RP[k]||{peak:0,d:r.dropped,t:r.total,recent:0};
+    const dt=r.total-p.t, dd=r.dropped-p.d;
+    p.recent = dt>0 ? Math.max(0,dd)/dt*100 : (dt<0?0:p.recent);
+    p.d=r.dropped; p.t=r.total;
+    if(r.kbps>p.peak) p.peak=r.kbps;
+    RP[k]=p;
+  }
+  R=next||{};
+}
+function rateHtml(k){
+  const r=R[k]; if(!r||!r.active) return '';
+  const p=RP[k]||{peak:0,recent:0};
+  const where = r.host==='edit' ? ' <span class="h">· edit PC</span>' : '';
+  if(r.reconnecting) return '<div class="d-rate err">↑ RECONNECTING — upload lost'+where+'</div>';
+  if(!r.kbps) return '<div class="d-rate warn">↑ measuring…'+where+'</div>';
+  let cls='';
+  if(r.kbps<300 || p.recent>=5) cls='err';
+  else if(p.recent>=1 || (p.peak>0 && r.kbps<p.peak*0.6)) cls='warn';
+  const pct = r.total ? r.dropped/r.total*100 : 0;
+  return '<div class="d-rate '+cls+'">↑ '+r.kbps.toLocaleString()+' kb/s · '+r.dropped.toLocaleString()+' dropped'+
+         (pct>=0.1?' ('+pct.toFixed(1)+'%)':'')+where+'</div>';
+}
 let armed=null, armTimer=null;
 // True from the moment GO LIVE / REHEARSE is sent until the relay answers.
 // The relay now refuses a second start, but the button must not even
@@ -354,7 +388,7 @@ function render(){
 
   const row=(k,note,pill)=>
     '<div class="dest'+(D[k]?'':' unpicked')+'"><div><div class="d-name">'+DEST_LABEL[k]+'</div>'+
-    '<div class="d-note">'+note+'</div></div>'+pill+'</div>';
+    '<div class="d-note">'+note+'</div>'+rateHtml(k)+'</div>'+pill+'</div>';
 
   // A Facebook row. Idle → a picker. Live → what the broadcast is doing.
   const fb=(k)=>{
@@ -502,8 +536,9 @@ async function poll(){
   if(b.ok&&b.data){ connected=!!b.data.connected; streaming=!!b.data.streaming;
                     ytLive=!!b.data.ytLive; dhLive=!!b.data.branchLive;
                     ncLive=!!b.data.ncLive; ncReady=!!b.data.ncReady;
-                    recording=!!b.data.recording; recMode=b.data.recMode||'none'; }
-  else connected=false;
+                    recording=!!b.data.recording; recMode=b.data.recMode||'none';
+                    rateTrack(b.data.rates); }
+  else { connected=false; rateTrack(null); }
   render();
 }
 

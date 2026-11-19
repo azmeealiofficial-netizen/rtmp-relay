@@ -295,7 +295,58 @@ const obsState = {
   lastError: '',
   lastUpdate: 0,
   edit: obsEditState,      // the editing PC's OBS (DHUVAS / NewsCast), see OBS_EDIT_WS_URL
+  // Live upload readout per destination, for the /golive rows (19 Nov 2026).
+  // null = that output is not running. Otherwise
+  // { active, kbps, dropped, total, reconnecting, host }.
+  rates: { voice: null, dhuvas: null, youtube: null, newscast: null },
 };
+
+// Bytes seen last time per output, to turn OBS's running byte counter into kb/s.
+const rateMem = {};
+function rateFrom(key, host, o) {
+  const now = Date.now();
+  const prev = rateMem[key];
+  let kbps = 0;
+  if (prev && o.bytes >= prev.bytes && now > prev.at) {
+    kbps = Math.round(((o.bytes - prev.bytes) * 8) / ((now - prev.at) / 1000) / 1000);
+  } else if (prev && o.bytes < prev.bytes) {
+    kbps = 0;   // counter restarted (output reconnected) — next sample is real
+  }
+  rateMem[key] = { bytes: o.bytes, at: now };
+  return { active: true, kbps, dropped: o.skipped || 0, total: o.total || 0,
+           reconnecting: !!o.reconnecting, host };
+}
+function rateClear(key) { obsState.rates[key] = null; delete rateMem[key]; }
+
+// Branch Output filters run as real OBS outputs named "<filter> (n)".
+// Read each one's counters on the OBS that holds it. Failures only blank
+// the readout — they never affect the outputs themselves.
+async function pollBranchRates(host) {
+  const mine = BRANCH_IDS.filter((t) => BRANCHES[t].host === host);
+  if (!mine.length) return;
+  if (!hostConnected(host)) { mine.forEach(rateClear); return; }
+  let list;
+  try { list = await obsCallOn(host, 'GetOutputList', undefined, 4000); }
+  catch (e) { mine.forEach(rateClear); return; }
+  for (const t of mine) {
+    const prefix = BRANCHES[t].filter + ' (';
+    const outs = (list.outputs || []).filter((o) => String(o.outputName || '').startsWith(prefix));
+    if (!outs.length) { rateClear(t); continue; }
+    const sum = { bytes: 0, skipped: 0, total: 0, active: false, reconnecting: false };
+    for (const o of outs) {
+      try {
+        const s = await obsCallOn(host, 'GetOutputStatus', { outputName: o.outputName }, 4000);
+        sum.bytes += s.outputBytes || 0;
+        sum.skipped += s.outputSkippedFrames || 0;
+        sum.total += s.outputTotalFrames || 0;
+        if (s.outputActive) sum.active = true;
+        if (s.outputReconnecting) sum.reconnecting = true;
+      } catch (_) { /* this output does not report — skip it */ }
+    }
+    if (!sum.active && !sum.reconnecting) { rateClear(t); continue; }
+    obsState.rates[t] = rateFrom(t, host, sum);
+  }
+}
 
 // vMix used amplitude = (v/100)^4. OBS's own fader is cubic, so the cube
 // keeps the slider feeling familiar AND matches what the OBS UI shows.
@@ -419,7 +470,13 @@ async function obsPollStats() {
     }
     lastBytes = bytes; lastBytesAt = now;
     obsState.stats.bytes = bytes;
+    obsState.rates.voice = st.outputActive
+      ? { active: true, kbps: obsState.stats.bitrate, dropped: st.outputSkippedFrames || 0,
+          total: st.outputTotalFrames || 0, reconnecting: !!st.outputReconnecting, host: 'main' }
+      : null;
   } catch (e) { /* ignore */ }
+
+  try { await pollBranchRates('main'); } catch (_) { /* readout only */ }
 
   // Branch Output does not report through obs-websocket at all, so in branch
   // mode filter-enabled IS the lamp — the same fidelity the Dhuvas and
@@ -486,6 +543,8 @@ if (obs) {
   obs.on('ConnectionClosed', () => {
     obsState.connected = false;
     obsState.streaming = false;
+    rateClear('voice');
+    BRANCH_IDS.filter((t) => BRANCHES[t].host === 'main').forEach(rateClear);
     obsScheduleReconnect();
   });
   obs.on('ConnectionError', (e) => {
@@ -575,6 +634,7 @@ if (obsEdit) {
 
   obsEditConnect();
   setInterval(() => { if (obsEditState.connected) refreshBranchFlags('edit'); }, 15000);
+  setInterval(() => { pollBranchRates('edit').catch(() => {}); }, 2000);
 } else if (OBS_EDIT_URL) {
   console.error('OBS_EDIT_WS_URL is set but obs-websocket-js is unavailable — editing PC control disabled');
 }
