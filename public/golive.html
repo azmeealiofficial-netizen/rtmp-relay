@@ -127,6 +127,18 @@ button.pill{min-height:34px}
 .link{background:none;color:var(--t3);font-size:11px;font-weight:700;letter-spacing:.8px;
   padding:8px 12px;border-radius:8px;text-decoration:none;display:inline-block}
 .link:hover,.link:active{color:var(--t1);background:var(--card)}
+
+/* kaani.live/ops switch */
+.opsrow{display:flex;align-items:center;justify-content:space-between;gap:12px;background:var(--card);
+  border:1px solid var(--bdr);border-radius:14px;padding:12px 14px;margin-bottom:16px}
+.opsrow.on{border-color:#ef444460;background:linear-gradient(180deg,#1a0c0c 0%,var(--card) 100%)}
+.ops-t{font-weight:800;font-size:13px;letter-spacing:.2px}
+.ops-s{font-size:11px;color:var(--t3);margin-top:2px}
+.opsrow.on .ops-s{color:var(--t2)}
+.ops-sw{min-width:78px;padding:11px 14px;border-radius:10px;background:var(--card2);color:var(--t2);
+  font-size:12px;font-weight:800;letter-spacing:.8px;border:1px solid var(--bdr2)}
+.opsrow.on .ops-sw{background:var(--red);color:#fff;border-color:var(--red)}
+.ops-sw:disabled{opacity:.6}
 </style>
 <!-- PIN gate. Loaded first so its fetch wrapper is in place before any page code runs. -->
 <script src="/authgate.js"></script>
@@ -143,6 +155,14 @@ button.pill{min-height:34px}
   <div class="p-off" id="psmOff">PROGRAM — waiting for feed</div>
   <div class="p-badge" id="psmBadge">PROGRAM</div>
   <button class="p-mute" id="psmMute" onclick="toggleMute()" title="Unmute">🔇</button>
+</div>
+
+<div class="opsrow" id="opsRow">
+  <div>
+    <div class="ops-t">Show on kaani.live/ops</div>
+    <div class="ops-s" id="opsSub">Off — taskforce screens show the map</div>
+  </div>
+  <button class="ops-sw" id="opsSw" onclick="tapOps()">OFF</button>
 </div>
 
 <div class="banner" id="banner">
@@ -832,6 +852,37 @@ function toggleMute(){
 poll(); setInterval(poll,3000); setInterval(()=>{ if(M.live) render(); },1000);
 psmPoll(); setInterval(psmPoll,5000);
 document.getElementById('title').addEventListener('input',disarm);
+// ---------------- kaani.live/ops switch ----------------
+// Sends the PROGRAM feed (the preview above) to the taskforce TV screens at
+// kaani.live/ops. Manual on purpose: matches and rehearsals stay off the
+// council screens unless someone turns this on. Screens follow within ~10 s.
+let opsOn=false, opsBusy=false;
+function opsShow(d){
+  opsOn=!!(d&&d.on);
+  document.getElementById('opsRow').classList.toggle('on',opsOn);
+  document.getElementById('opsSw').textContent=opsOn?'ON':'OFF';
+  let sub='Off — taskforce screens show the map';
+  if(opsOn){
+    const t=d.since?new Date(d.since).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}):'';
+    sub=(psmUp?'On air on the taskforce screens':'On — waiting for the PROGRAM feed')+(t?' · since '+t:'');
+  }
+  document.getElementById('opsSub').textContent=sub;
+}
+async function opsLoad(){
+  try{const r=await fetch('/api/ops/live',{cache:'no-store'}); if(r.ok) opsShow(await r.json());}catch(_){}
+}
+async function tapOps(){
+  if(opsBusy)return; opsBusy=true;
+  const b=document.getElementById('opsSw'); b.disabled=true;
+  try{
+    const r=await fetch('/api/ops/live',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({on:!opsOn})});
+    if(r.ok) opsShow(await r.json());
+    else msg('Could not change the kaani.live/ops switch ('+r.status+')','err');
+  }catch(e){ msg('Could not reach the relay: '+e.message,'err'); }
+  finally{ opsBusy=false; b.disabled=false; }
+}
+opsLoad(); setInterval(opsLoad,10000);
 </script>
 </body>
 </html>
