@@ -2460,33 +2460,6 @@ app.get(/^\/llhls\/((?:live|srt)\/[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+)$/, async (req
   }
 });
 
-// ---- kaani.live/ops: show the Program feed on the taskforce screens --------
-// A manual switch on /golive. The ops page (kaani.live/ops) reads GET every
-// ~10 s and, while `on` is true and the Program feed is up, plays the same
-// LL-HLS / HLS feed as the /golive preview. Turning it on needs the /golive
-// PIN (POST goes through the auth gate); reading it is public.
-// Kept in memory on purpose: a relay restart turns it OFF, never leaves
-// council screens showing something nobody chose to send.
-const opsLive = { on: false, since: 0 };
-function opsLiveJson() {
-  return { on: opsLive.on, since: opsLive.since,
-           ll: '/llhls/live/program/index.m3u8', hls: '/hls/program.m3u8' };
-}
-app.get('/api/ops/live', (req, res) => {
-  res.set('Access-Control-Allow-Origin', '*');
-  res.set('Cache-Control', 'no-store');
-  res.json(opsLiveJson());
-});
-app.post('/api/ops/live', (req, res) => {
-  const on = !!(req.body && req.body.on === true);
-  if (on !== opsLive.on) {
-    opsLive.on = on;
-    opsLive.since = on ? Date.now() : 0;
-    console.log('[ops] kaani.live/ops live ' + (on ? 'ON' : 'OFF'));
-  }
-  res.json(opsLiveJson());
-});
-
 // ---- Reporters (persisted to Postgres when available) ----
 // Shape: { id, name, location, photo, tagVisible, pv }
 //   photo: base64 data URL or '' (optional — tag shows text-only without it)
