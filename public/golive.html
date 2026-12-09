@@ -764,6 +764,9 @@ let hls=null, psmUp=false, psmSrc=null;
 //  LL  — Low-Latency HLS from MediaMTX via the relay (~2-4 s). Preferred.
 //  HLS — classic nginx HLS (~10-15 s). Fallback if MediaMTX has nothing.
 const PSM_LL='/llhls/live/program/index.m3u8', PSM_HLS='/hls/program.m3u8';
+// 9 Dec 2026: LL preview showed a black picture — back to classic HLS only.
+// Set to true to try LL-HLS again (falls back to classic HLS if it isn't there).
+const PSM_USE_LL=false;
 
 function psmStop(){
   if(hls){ try{hls.destroy();}catch(_){ } hls=null; }
@@ -816,7 +819,7 @@ async function psmPoll(){
     }
     return;
   }
-  if(await psmProbe(PSM_LL)) psmStart(PSM_LL);
+  if(PSM_USE_LL && await psmProbe(PSM_LL)) psmStart(PSM_LL);
   else if(await psmProbe(PSM_HLS)) psmStart(PSM_HLS);
 }
 
